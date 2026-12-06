@@ -1,4 +1,4 @@
-import logging
+\import logging
 import re
 from pathlib import Path
 
@@ -35,6 +35,7 @@ giga_client = GigaChat(
 # ========== Загрузка правил из RULES.md ==========
 RULES_PATH = Path(__file__).parent / "RULES.md"
 
+
 def load_rules() -> str:
     """Загружает правила из RULES.md. Если файла нет — возвращает базовые правила."""
     try:
@@ -45,14 +46,15 @@ def load_rules() -> str:
         logger.warning("RULES.md не найден по пути %s — использую правила по умолчанию", RULES_PATH)
         return (
             "Отвечай только в рамках выбранного предмета. "
-            "Используй только чистый текст без Markdown-разметки."
+            "Используй только чистый текст без Markdown, без LaTeX и без знака доллара."
         )
     except Exception as e:
         logger.error("Ошибка чтения RULES.md: %s", e)
         return (
             "Отвечай только в рамках выбранного предмета. "
-            "Используй только чистый текст без Markdown-разметки."
+            "Используй только чистый текст без Markdown, без LaTeX и без знака доллара."
         )
+
 
 RULES_TEXT = load_rules()
 
@@ -131,49 +133,57 @@ def stopped_inline_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-# ---------- Очистка Markdown ----------
+# ---------- Очистка Markdown и LaTeX ----------
 
 def strip_markdown(text: str) -> str:
-    """Убирает типичную Markdown-разметку, оставляя чистый текст."""
+    """Убирает Markdown-разметку, LaTeX и знаки доллара, оставляя чистый текст."""
     if not text:
         return text
-    # Блоки кода ```...```
+
+    # --- LaTeX-разметка ---
+    text = re.sub(r"\\\[(.*?)\\\]", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"\\\((.*?)\\\)", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"\$\$(.*?)\$\$", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"\$([^$\n]+?)\$", r"\1", text)
+    text = text.replace("$", "")
+
+    # --- Типичные LaTeX-команды ---
+    text = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1/\2", text)
+    text = re.sub(r"\\sqrt\{([^{}]+)\}", r"корень из \1", text)
+    text = text.replace("\\cdot", "*").replace("\\times", "*")
+    text = text.replace("\\le", "<=").replace("\\leq", "<=")
+    text = text.replace("\\ge", ">=").replace("\\geq", ">=")
+    text = text.replace("\\ne", "!=").replace("\\neq", "!=")
+    text = text.replace("\\pi", "пи")
+    text = re.sub(r"\\[a-zA-Z]+\{([^{}]*)\}", r"\1", text)
+    text = re.sub(r"\\[a-zA-Z]+", "", text)
+
+    # --- Markdown ---
     text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
-    # Инлайн-код `...`
     text = re.sub(r"`([^`]*)`", r"\1", text)
-    # Заголовки #, ##, ...
     text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
-    # Жирный **...** и __...__
     text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
     text = re.sub(r"__(.*?)__", r"\1", text)
-    # Курсив *...* и _..._
     text = re.sub(r"\*(.*?)\*", r"\1", text)
     text = re.sub(r"_(.*?)_", r"\1", text)
-    # Маркеры списков в начале строки
     text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.MULTILINE)
-    # Цитаты >
     text = re.sub(r"^\s*>\s?", "", text, flags=re.MULTILINE)
-    # Ссылки [текст](url) -> текст
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    # Горизонтальные линии ---
     text = re.sub(r"^\s*-{3,}\s*$", "", text, flags=re.MULTILINE)
-    # Лишние пустые строки
     text = re.sub(r"\n{3,}", "\n\n", text)
+
     return text.strip()
 
 
 # ---------- GigaChat ----------
 
 async def ask_gigachat(subject_name: str, grade: str, task_text: str) -> str:
-    """
-    Отправляет задачу в GigaChat.
-    В SYSTEM-сообщении передаются правила из RULES.md:
-      - отвечать только по выбранному предмету;
-      - только чистый текст без Markdown.
-    """
+    """Отправляет задачу в GigaChat с правилами из RULES.md и чистит ответ."""
     system_prompt = (
         f"Ты — помощник по учёбе. Предмет: {subject_name}, класс: {grade}.\n\n"
-        f"Строго соблюдай следующие правила:\n\n{RULES_TEXT}"
+        f"Строго соблюдай следующие правила:\n\n{RULES_TEXT}\n\n"
+        f"Особое напоминание: НИКОГДА не используй знак доллара ($) и LaTeX. "
+        f"Числа и формулы пиши обычным текстом, например: x = 3, 2 + 2 = 4, 1/2."
     )
 
     user_prompt = f"Реши задачу и объясни решение по шагам.\n\n{task_text}"
@@ -189,7 +199,6 @@ async def ask_gigachat(subject_name: str, grade: str, task_text: str) -> str:
         answer = response.choices[0].message.content
         if not answer:
             return "Модель вернула пустой ответ."
-        # Дополнительная страховка: убираем Markdown
         return strip_markdown(answer)
     except Exception as e:
         logger.error("GigaChat API error: %s", e)
@@ -408,10 +417,8 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"🤔 Думаю над задачей по предмету {subject_name}, {grade} класс..."
         )
 
-        # GigaChat уже возвращает очищенный от Markdown текст
         answer = await ask_gigachat(subject_name, grade, task_text)
 
-        # Telegram: лимит 4096 символов
         if len(answer) <= 4000:
             await wait_msg.edit_text(answer)
         else:
