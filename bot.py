@@ -1,4 +1,6 @@
 import logging
+import re
+from pathlib import Path
 
 from gigachat import GigaChat
 from gigachat.models import Chat, Messages, MessagesRole
@@ -19,7 +21,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ========== 配置区域 ==========
-TOKEN = "9284766898:AAHydkJ4Fu74CBavAV7Qv1OLMtcKYjiy11M"  # 建议改用环境变量
+TOKEN = "9284766898:AAHydkJ4Fu74CBavAV7Qv1OLMtcKYjiy11M"
 
 GIGACHAT_CREDENTIALS = "MDFhMGE1NmYtNGE0ZS03YmUxLTg1MDgtYTExMmRjYmZkMDkwOjdhOGU2MjczLTM3NmMtNDZlZC1hY2JmLWE3N2ZkYzI3ZmFkNQ=="
 
@@ -29,6 +31,31 @@ giga_client = GigaChat(
     model="GigaChat-2",
     verify_ssl_certs=False,
 )
+
+# ========== Загрузка правил из RULES.md ==========
+RULES_PATH = Path(__file__).parent / "RULES.md"
+
+def load_rules() -> str:
+    """Загружает правила из RULES.md. Если файла нет — возвращает базовые правила."""
+    try:
+        rules = RULES_PATH.read_text(encoding="utf-8").strip()
+        logger.info("RULES.md загружен (%d символов)", len(rules))
+        return rules
+    except FileNotFoundError:
+        logger.warning("RULES.md не найден по пути %s — использую правила по умолчанию", RULES_PATH)
+        return (
+            "Отвечай только в рамках выбранного предмета. "
+            "Используй только чистый текст без Markdown-разметки."
+        )
+    except Exception as e:
+        logger.error("Ошибка чтения RULES.md: %s", e)
+        return (
+            "Отвечай только в рамках выбранного предмета. "
+            "Используй только чистый текст без Markdown-разметки."
+        )
+
+RULES_TEXT = load_rules()
+
 
 SUBJECTS = {
     "russian": "Русский язык",
@@ -48,7 +75,6 @@ SUBJECT_BUTTONS = {
 
 GRADES = ["6", "7", "8", "9"]
 
-# Кнопки управления
 BTN_START = "🚀 Старт"
 BTN_STOP = "🛑 Стоп"
 
@@ -56,7 +82,6 @@ BTN_STOP = "🛑 Стоп"
 # ---------- Клавиатуры ----------
 
 def main_reply_keyboard() -> ReplyKeyboardMarkup:
-    """Постоянная клавиатура: Старт/Стоп + предметы."""
     subject_items = list(SUBJECT_BUTTONS)
     rows = [subject_items[i:i + 2] for i in range(0, len(subject_items), 2)]
     rows.append([KeyboardButton(BTN_START), KeyboardButton(BTN_STOP)])
@@ -69,7 +94,6 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
 
 
 def control_inline_keyboard() -> InlineKeyboardMarkup:
-    """Inline-кнопки Старт/Стоп для меню."""
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🚀 Старт", callback_data="control:start"),
@@ -102,35 +126,79 @@ def actions_inline_keyboard(subject_key: str, grade: str) -> InlineKeyboardMarku
 
 
 def stopped_inline_keyboard() -> InlineKeyboardMarkup:
-    """Кнопка, которая показывается, когда бот остановлен."""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🚀 Запустить бота", callback_data="control:start")],
     ])
 
 
+# ---------- Очистка Markdown ----------
+
+def strip_markdown(text: str) -> str:
+    """Убирает типичную Markdown-разметку, оставляя чистый текст."""
+    if not text:
+        return text
+    # Блоки кода ```...```
+    text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    # Инлайн-код `...`
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    # Заголовки #, ##, ...
+    text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
+    # Жирный **...** и __...__
+    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
+    text = re.sub(r"__(.*?)__", r"\1", text)
+    # Курсив *...* и _..._
+    text = re.sub(r"\*(.*?)\*", r"\1", text)
+    text = re.sub(r"_(.*?)_", r"\1", text)
+    # Маркеры списков в начале строки
+    text = re.sub(r"^\s*[-*+]\s+", "", text, flags=re.MULTILINE)
+    # Цитаты >
+    text = re.sub(r"^\s*>\s?", "", text, flags=re.MULTILINE)
+    # Ссылки [текст](url) -> текст
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    # Горизонтальные линии ---
+    text = re.sub(r"^\s*-{3,}\s*$", "", text, flags=re.MULTILINE)
+    # Лишние пустые строки
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 # ---------- GigaChat ----------
 
 async def ask_gigachat(subject_name: str, grade: str, task_text: str) -> str:
-    prompt = (
-        f"Ты — помощник по учёбе. Предмет: {subject_name}, класс: {grade}.\n"
-        f"Реши следующую задачу и объясни решение по шагам:\n\n{task_text}"
+    """
+    Отправляет задачу в GigaChat.
+    В SYSTEM-сообщении передаются правила из RULES.md:
+      - отвечать только по выбранному предмету;
+      - только чистый текст без Markdown.
+    """
+    system_prompt = (
+        f"Ты — помощник по учёбе. Предмет: {subject_name}, класс: {grade}.\n\n"
+        f"Строго соблюдай следующие правила:\n\n{RULES_TEXT}"
     )
+
+    user_prompt = f"Реши задачу и объясни решение по шагам.\n\n{task_text}"
+
     try:
         chat = Chat(
-            messages=[Messages(role=MessagesRole.USER, content=prompt)]
+            messages=[
+                Messages(role=MessagesRole.SYSTEM, content=system_prompt),
+                Messages(role=MessagesRole.USER, content=user_prompt),
+            ]
         )
         response = giga_client.chat(chat)
         answer = response.choices[0].message.content
-        return answer if answer else "❌ Модель вернула пустой ответ."
+        if not answer:
+            return "Модель вернула пустой ответ."
+        # Дополнительная страховка: убираем Markdown
+        return strip_markdown(answer)
     except Exception as e:
         logger.error("GigaChat API error: %s", e)
-        return "❌ Не удалось получить ответ от GigaChat. Попробуйте позже."
+        return "Не удалось получить ответ от GigaChat. Попробуйте позже."
 
 
 # ---------- Вспомогательные ----------
 
 def is_running(context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """По умолчанию бот считается запущенным."""
     return context.user_data.get("running", True)
 
 
@@ -139,9 +207,8 @@ def is_running(context: ContextTypes.DEFAULT_TYPE) -> bool:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["running"] = True
     await update.message.reply_text(
-        "Привет! Я чат-бот *Reshatel*.\n"
-        "Выбери предмет кнопками ниже или управляй ботом через кнопки *Старт* / *Стоп*.",
-        parse_mode="Markdown",
+        "Привет! Я чат-бот Reshatel.\n"
+        "Выбери предмет кнопками ниже или управляй ботом через кнопки Старт / Стоп.",
         reply_markup=main_reply_keyboard()
     )
     await update.message.reply_text(
@@ -154,10 +221,9 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     context.user_data["running"] = False
     context.user_data["awaiting_task"] = False
     await update.message.reply_text(
-        "🛑 *Бот остановлен.*\n\n"
+        "🛑 Бот остановлен.\n\n"
         "Пока бот не работает, он не будет отвечать на сообщения.\n"
-        "Нажми *🚀 Старт* или отправь /start, чтобы возобновить.",
-        parse_mode="Markdown",
+        "Нажми 🚀 Старт или отправь /start, чтобы возобновить.",
         reply_markup=stopped_inline_keyboard()
     )
 
@@ -165,8 +231,7 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["running"] = True
     await update.message.reply_text(
-        "✅ *Бот снова работает!*\nВыбери предмет:",
-        parse_mode="Markdown",
+        "✅ Бот снова работает!\nВыбери предмет:",
         reply_markup=main_reply_keyboard()
     )
 
@@ -174,15 +239,13 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def handle_subject_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_running(context):
         await update.message.reply_text(
-            "🛑 Бот остановлен. Нажми *🚀 Старт*, чтобы запустить.",
-            parse_mode="Markdown",
+            "🛑 Бот остановлен. Нажми 🚀 Старт, чтобы запустить.",
             reply_markup=stopped_inline_keyboard()
         )
         return
 
     text = update.message.text
 
-    # Кнопки Старт / Стоп
     if text == BTN_START:
         await resume_command(update, context)
         return
@@ -194,8 +257,7 @@ async def handle_subject_text(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not key:
         return
     await update.message.reply_text(
-        f"Предмет: *{SUBJECTS[key]}*\nВыбери класс:",
-        parse_mode="Markdown",
+        f"Предмет: {SUBJECTS[key]}\nВыбери класс:",
         reply_markup=grades_inline_keyboard(key)
     )
 
@@ -210,14 +272,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data["running"] = True
         try:
             await q.edit_message_text(
-                "✅ *Бот запущен!*\nВыбери предмет кнопками ниже.",
-                parse_mode="Markdown",
+                "✅ Бот запущен!\nВыбери предмет кнопками ниже.",
                 reply_markup=control_inline_keyboard()
             )
         except Exception:
             await q.message.reply_text(
-                "✅ *Бот запущен!*\nВыбери предмет кнопками ниже.",
-                parse_mode="Markdown",
+                "✅ Бот запущен!\nВыбери предмет кнопками ниже.",
                 reply_markup=main_reply_keyboard()
             )
         return
@@ -227,24 +287,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data["awaiting_task"] = False
         try:
             await q.edit_message_text(
-                "🛑 *Бот остановлен.*\n\n"
-                "Нажми *🚀 Запустить бота*, чтобы возобновить работу.",
-                parse_mode="Markdown",
+                "🛑 Бот остановлен.\n\nНажми 🚀 Запустить бота, чтобы возобновить работу.",
                 reply_markup=stopped_inline_keyboard()
             )
         except Exception:
             await q.message.reply_text(
-                "🛑 *Бот остановлен.*",
-                parse_mode="Markdown",
+                "🛑 Бот остановлен.",
                 reply_markup=stopped_inline_keyboard()
             )
         return
 
-    # --- Всё остальное работает только когда бот запущен ---
+    # --- Всё остальное только если бот запущен ---
     if not is_running(context):
         await q.message.reply_text(
-            "🛑 Бот остановлен. Нажми *🚀 Запустить бота*, чтобы продолжить.",
-            parse_mode="Markdown",
+            "🛑 Бот остановлен. Нажми 🚀 Запустить бота, чтобы продолжить.",
             reply_markup=stopped_inline_keyboard()
         )
         return
@@ -264,10 +320,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data["grade"] = grade
 
         await q.edit_message_text(
-            f"✅ *{subject_name}*, *{grade} класс*\n\n"
-            f"Здравствуйте! Я чат-бот *Reshatel*.\n"
+            f"✅ {subject_name}, {grade} класс\n\n"
+            f"Здравствуйте! Я чат-бот Reshatel.\n"
             f"Что нужно решить или узнать?",
-            parse_mode="Markdown",
             reply_markup=actions_inline_keyboard(subject_key, grade)
         )
         return
@@ -275,9 +330,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data.startswith("solve:"):
         _, subject_key, grade = data.split(":", 2)
         await q.edit_message_text(
-            f"✏️ *{SUBJECTS[subject_key]}, {grade} класс*\n\n"
+            f"✏️ {SUBJECTS[subject_key]}, {grade} класс\n\n"
             f"Напишите условие задачи — я помогу с решением.",
-            parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
                 [
                     InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}"),
@@ -291,9 +345,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data.startswith("learn:"):
         _, subject_key, grade = data.split(":", 2)
         await q.edit_message_text(
-            f"📖 *{SUBJECTS[subject_key]}, {grade} класс — теория*\n\n"
+            f"📖 {SUBJECTS[subject_key]}, {grade} класс — теория\n\n"
             f"Здесь будет список тем и материалы.",
-            parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
                 [
                     InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}"),
@@ -306,9 +359,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data.startswith("examples:"):
         _, subject_key, grade = data.split(":", 2)
         await q.edit_message_text(
-            f"📝 *{SUBJECTS[subject_key]}, {grade} класс — примеры*\n\n"
+            f"📝 {SUBJECTS[subject_key]}, {grade} класс — примеры\n\n"
             f"Здесь будут примеры заданий.",
-            parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
                 [
                     InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}"),
@@ -324,22 +376,18 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/start — 🚀 запустить бота и открыть меню\n"
         "/stop — 🛑 остановить бота\n"
         "/help — эта справка\n\n"
-        "Также можно пользоваться кнопками *Старт* / *Стоп* внизу экрана.",
-        parse_mode="Markdown"
+        "Также можно пользоваться кнопками Старт / Стоп внизу экрана."
     )
 
 
 async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    # Если бот остановлен — игнорируем (или подсказываем)
     if not is_running(context):
         await update.message.reply_text(
-            "🛑 Бот остановлен. Нажми *🚀 Старт*, чтобы запустить.",
-            parse_mode="Markdown",
+            "🛑 Бот остановлен. Нажми 🚀 Старт, чтобы запустить.",
             reply_markup=stopped_inline_keyboard()
         )
         return
 
-    # Обработка кнопок Старт/Стоп из reply-клавиатуры
     text = update.message.text
     if text == BTN_START:
         await resume_command(update, context)
@@ -348,7 +396,6 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await stop_command(update, context)
         return
 
-    # Режим ожидания задачи
     if context.user_data.get("awaiting_task"):
         context.user_data["awaiting_task"] = False
 
@@ -358,12 +405,13 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         task_text = update.message.text
 
         wait_msg = await update.message.reply_text(
-            f"🤔 Думаю над задачей по предмету *{subject_name}*, *{grade} класс*...",
-            parse_mode="Markdown"
+            f"🤔 Думаю над задачей по предмету {subject_name}, {grade} класс..."
         )
 
+        # GigaChat уже возвращает очищенный от Markdown текст
         answer = await ask_gigachat(subject_name, grade, task_text)
 
+        # Telegram: лимит 4096 символов
         if len(answer) <= 4000:
             await wait_msg.edit_text(answer)
         else:
@@ -393,7 +441,6 @@ def main() -> None:
     app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CommandHandler("help", help_command))
 
-    # Предметы (только когда бот запущен — внутри хендлера проверка)
     pattern = "^(" + "|".join(s.replace("|", r"\|") for s in SUBJECT_BUTTONS) + "|" + BTN_START + "|" + BTN_STOP + ")$"
     app.add_handler(MessageHandler(
         filters.TEXT & ~filters.COMMAND & filters.Regex(pattern),
