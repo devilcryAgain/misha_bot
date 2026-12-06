@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 TOKEN = "9284766898:AAHydkJ4Fu74CBavAV7Qv1OLMtcKYjiy11M"  # 建议改用环境变量
 
 # GigaChat 授权密钥（在 Sber Studio 获取）
-GIGACHAT_CREDENTIALS = "MDFhMGE1NmYtNGE0ZS03YmUxLTg1MDgtYTExMmRjYmZkMDkwOjNkMGJjYjlmLTUwZDEtNDgxNS04ODE0LTMzNTY0MGNlNDRjMg=="
+GIGACHAT_CREDENTIALS = "MDFhMGE1NmYtNGE0ZS03YmUxLTg1MDgtYTExMmRjYmZkMDkwOjdhOGU2MjczLTM3NmMtNDZlZC1hY2JmLWE3N2ZkYzI3ZmFkNQ=="
 
 # 初始化 GigaChat 客户端
 # verify_ssl_certs=False 适用于开发环境；生产环境建议安装证书后去掉此参数
