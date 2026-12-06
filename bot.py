@@ -1,5 +1,6 @@
 import logging
 import re
+import asyncio
 from pathlib import Path
 
 from gigachat import GigaChat
@@ -25,6 +26,9 @@ TOKEN = "9284766898:AAHydkJ4Fu74CBavAV7Qv1OLMtcKYjiy11M"
 
 GIGACHAT_CREDENTIALS = "MDFhMGE1NmYtNGE0ZS03YmUxLTg1MDgtYTExMmRjYmZkMDkwOjdhOGU2MjczLTM3NmMtNDZlZC1hY2JmLWE3N2ZkYzI3ZmFkNQ=="
 
+# Таймаут бездействия (секунды). Если пользователь не пишет — бот сам останавливается.
+IDLE_TIMEOUT = 10 * 60  # 10 минут
+
 giga_client = GigaChat(
     credentials=GIGACHAT_CREDENTIALS,
     scope="GIGACHAT_API_PERS",
@@ -37,7 +41,6 @@ RULES_PATH = Path(__file__).parent / "RULES.md"
 
 
 def load_rules() -> str:
-    """Загружает правила из RULES.md. Если файла нет — возвращает базовые правила."""
     try:
         rules = RULES_PATH.read_text(encoding="utf-8").strip()
         logger.info("RULES.md загружен (%d символов)", len(rules))
@@ -105,25 +108,29 @@ def control_inline_keyboard() -> InlineKeyboardMarkup:
 
 
 def grades_inline_keyboard(subject_key: str) -> InlineKeyboardMarkup:
+    # «Стоп» убран из подменю — чтобы не мешал после каждого примера
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"{g} класс", callback_data=f"grade:{subject_key}:{g}")
          for g in GRADES],
-        [
-            InlineKeyboardButton("⬅ Назад", callback_data="back:subjects"),
-            InlineKeyboardButton("🛑 Стоп", callback_data="control:stop"),
-        ],
+        [InlineKeyboardButton("⬅ Назад", callback_data="back:subjects")],
     ])
 
 
 def actions_inline_keyboard(subject_key: str, grade: str) -> InlineKeyboardMarkup:
+    # «Стоп» убран — после ответа бот остаётся в рабочем режиме
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✏️ Решить задачу", callback_data=f"solve:{subject_key}:{grade}")],
         [InlineKeyboardButton("📖 Узнать теорию", callback_data=f"learn:{subject_key}:{grade}")],
         [InlineKeyboardButton("📝 Примеры заданий", callback_data=f"examples:{subject_key}:{grade}")],
-        [
-            InlineKeyboardButton("🔄 Сменить предмет/класс", callback_data="back:subjects"),
-            InlineKeyboardButton("🛑 Стоп", callback_data="control:stop"),
-        ],
+        [InlineKeyboardButton("🔄 Сменить предмет/класс", callback_data="back:subjects")],
+    ])
+
+
+def after_answer_keyboard(subject_key: str, grade: str) -> InlineKeyboardMarkup:
+    """Клавиатура после ответа: продолжить работу без перезапуска."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Ещё задача", callback_data=f"solve:{subject_key}:{grade}")],
+        [InlineKeyboardButton("🔄 Другой предмет", callback_data="back:subjects")],
     ])
 
 
@@ -136,18 +143,17 @@ def stopped_inline_keyboard() -> InlineKeyboardMarkup:
 # ---------- Очистка Markdown и LaTeX ----------
 
 def strip_markdown(text: str) -> str:
-    """Убирает Markdown-разметку, LaTeX и знаки доллара, оставляя чистый текст."""
     if not text:
         return text
 
-    # --- LaTeX-разметка ---
+    # LaTeX-разметка
     text = re.sub(r"\\\[(.*?)\\\]", r"\1", text, flags=re.DOTALL)
     text = re.sub(r"\\\((.*?)\\\)", r"\1", text, flags=re.DOTALL)
     text = re.sub(r"\$\$(.*?)\$\$", r"\1", text, flags=re.DOTALL)
     text = re.sub(r"\$([^$\n]+?)\$", r"\1", text)
     text = text.replace("$", "")
 
-    # --- Типичные LaTeX-команды ---
+    # Типичные LaTeX-команды
     text = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"\1/\2", text)
     text = re.sub(r"\\sqrt\{([^{}]+)\}", r"корень из \1", text)
     text = text.replace("\\cdot", "*").replace("\\times", "*")
@@ -158,7 +164,7 @@ def strip_markdown(text: str) -> str:
     text = re.sub(r"\\[a-zA-Z]+\{([^{}]*)\}", r"\1", text)
     text = re.sub(r"\\[a-zA-Z]+", "", text)
 
-    # --- Markdown ---
+    # Markdown
     text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
     text = re.sub(r"`([^`]*)`", r"\1", text)
     text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
@@ -178,14 +184,12 @@ def strip_markdown(text: str) -> str:
 # ---------- GigaChat ----------
 
 async def ask_gigachat(subject_name: str, grade: str, task_text: str) -> str:
-    """Отправляет задачу в GigaChat с правилами из RULES.md и чистит ответ."""
     system_prompt = (
         f"Ты — помощник по учёбе. Предмет: {subject_name}, класс: {grade}.\n\n"
         f"Строго соблюдай следующие правила:\n\n{RULES_TEXT}\n\n"
         f"Особое напоминание: НИКОГДА не используй знак доллара ($) и LaTeX. "
         f"Числа и формулы пиши обычным текстом, например: x = 3, 2 + 2 = 4, 1/2."
     )
-
     user_prompt = f"Реши задачу и объясни решение по шагам.\n\n{task_text}"
 
     try:
@@ -205,16 +209,62 @@ async def ask_gigachat(subject_name: str, grade: str, task_text: str) -> str:
         return "Не удалось получить ответ от GigaChat. Попробуйте позже."
 
 
-# ---------- Вспомогательные ----------
+# ---------- Управление состоянием и автостоп ----------
 
 def is_running(context: ContextTypes.DEFAULT_TYPE) -> bool:
     return context.user_data.get("running", True)
+
+
+def cancel_idle_timer(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Отменяет таймер автостопа, если он есть."""
+    job = context.user_data.get("idle_job")
+    if job:
+        try:
+            job.schedule_removal()
+        except Exception:
+            pass
+        context.user_data["idle_job"] = None
+
+
+def schedule_idle_timer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Планирует автостоп, если пользователь бездействует IDLE_TIMEOUT секунд."""
+    cancel_idle_timer(context)
+
+    chat_id = update.effective_chat.id
+
+    async def auto_stop(ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        if not ctx.user_data.get("running", True):
+            return
+        ctx.user_data["running"] = False
+        ctx.user_data["awaiting_task"] = False
+        try:
+            await ctx.bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    "🛑 Бот автоматически остановлен из-за бездействия.\n\n"
+                    "Нажми 🚀 Старт, чтобы продолжить работу."
+                ),
+                reply_markup=stopped_inline_keyboard()
+            )
+        except Exception as e:
+            logger.error("Не удалось отправить сообщение автостопа: %s", e)
+
+    job = context.job_queue.run_once(auto_stop, when=IDLE_TIMEOUT)
+    context.user_data["idle_job"] = job
+
+
+def touch_activity(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Сбрасывает таймер бездействия при любой активности пользователя."""
+    if update.effective_chat:
+        schedule_idle_timer(update, context)
 
 
 # ---------- Обработчики ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["running"] = True
+    context.user_data["awaiting_task"] = False
+    touch_activity(update, context)
     await update.message.reply_text(
         "Привет! Я чат-бот Reshatel.\n"
         "Выбери предмет кнопками ниже или управляй ботом через кнопки Старт / Стоп.",
@@ -229,9 +279,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["running"] = False
     context.user_data["awaiting_task"] = False
+    cancel_idle_timer(context)
     await update.message.reply_text(
         "🛑 Бот остановлен.\n\n"
-        "Пока бот не работает, он не будет отвечать на сообщения.\n"
         "Нажми 🚀 Старт или отправь /start, чтобы возобновить.",
         reply_markup=stopped_inline_keyboard()
     )
@@ -239,6 +289,7 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["running"] = True
+    touch_activity(update, context)
     await update.message.reply_text(
         "✅ Бот снова работает!\nВыбери предмет:",
         reply_markup=main_reply_keyboard()
@@ -246,6 +297,8 @@ async def resume_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def handle_subject_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    touch_activity(update, context)
+
     if not is_running(context):
         await update.message.reply_text(
             "🛑 Бот остановлен. Нажми 🚀 Старт, чтобы запустить.",
@@ -279,6 +332,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # --- Управление Старт/Стоп ---
     if data == "control:start":
         context.user_data["running"] = True
+        touch_activity(update, context)
         try:
             await q.edit_message_text(
                 "✅ Бот запущен!\nВыбери предмет кнопками ниже.",
@@ -294,6 +348,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == "control:stop":
         context.user_data["running"] = False
         context.user_data["awaiting_task"] = False
+        cancel_idle_timer(context)
         try:
             await q.edit_message_text(
                 "🛑 Бот остановлен.\n\nНажми 🚀 Запустить бота, чтобы возобновить работу.",
@@ -313,6 +368,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=stopped_inline_keyboard()
         )
         return
+
+    touch_activity(update, context)
 
     if data == "back:subjects":
         await q.edit_message_text(
@@ -338,14 +395,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith("solve:"):
         _, subject_key, grade = data.split(":", 2)
+        context.user_data["subject"] = subject_key
+        context.user_data["grade"] = grade
         await q.edit_message_text(
             f"✏️ {SUBJECTS[subject_key]}, {grade} класс\n\n"
             f"Напишите условие задачи — я помогу с решением.",
             reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}"),
-                    InlineKeyboardButton("🛑 Стоп", callback_data="control:stop"),
-                ]
+                [InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}")]
             ])
         )
         context.user_data["awaiting_task"] = True
@@ -357,10 +413,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"📖 {SUBJECTS[subject_key]}, {grade} класс — теория\n\n"
             f"Здесь будет список тем и материалы.",
             reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}"),
-                    InlineKeyboardButton("🛑 Стоп", callback_data="control:stop"),
-                ]
+                [InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}")]
             ])
         )
         return
@@ -371,10 +424,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"📝 {SUBJECTS[subject_key]}, {grade} класс — примеры\n\n"
             f"Здесь будут примеры заданий.",
             reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}"),
-                    InlineKeyboardButton("🛑 Стоп", callback_data="control:stop"),
-                ]
+                [InlineKeyboardButton("⬅ Назад", callback_data=f"grade:{subject_key}:{grade}")]
             ])
         )
         return
@@ -385,7 +435,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/start — 🚀 запустить бота и открыть меню\n"
         "/stop — 🛑 остановить бота\n"
         "/help — эта справка\n\n"
-        "Также можно пользоваться кнопками Старт / Стоп внизу экрана."
+        "Бот автоматически остановится, если вы не пишете 10 минут."
     )
 
 
@@ -405,6 +455,8 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await stop_command(update, context)
         return
 
+    touch_activity(update, context)
+
     if context.user_data.get("awaiting_task"):
         context.user_data["awaiting_task"] = False
 
@@ -419,10 +471,20 @@ async def echo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
         answer = await ask_gigachat(subject_name, grade, task_text)
 
+        # Отправляем ответ + кнопки «Ещё задача» / «Другой предмет».
+        # Бот НЕ останавливается и НЕ просит перезапуститься.
         if len(answer) <= 4000:
-            await wait_msg.edit_text(answer)
+            await wait_msg.edit_text(
+                answer,
+                reply_markup=after_answer_keyboard(subject_key, grade)
+            )
         else:
-            await wait_msg.edit_text(answer[:4000] + "\n\n... (ответ обрезан)")
+            await wait_msg.edit_text(
+                answer[:4000] + "\n\n... (ответ обрезан)",
+                reply_markup=after_answer_keyboard(subject_key, grade)
+            )
+        # После ответа снова ждём ввода задачи (можно сразу писать следующую)
+        context.user_data["awaiting_task"] = True
         return
 
     await update.message.reply_text(
