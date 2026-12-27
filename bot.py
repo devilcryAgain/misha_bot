@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 # ========== 配置区域 ==========
 TOKEN = "9284766898:AAHydkJ4Fu74CBavAV7Qv1OLMtcKYjiy11M"
 
-GIGACHAT_CREDENTIALS = "MDFhMGE1NmYtNGE0ZS03YmUxLTg1MDgtYTExMmRjYmZkMDkwOjdhOGU2MjczLTM3NmMtNDZlZC1hY2JmLWE3N2ZkYzI3ZmFkNQ=="
+GIGACHAT_CREDENTIALS = "MDFhMGE1NmYtNGE0ZS03YmUxLTg1MDgtYTExMmRjYmZkMDkwOjM2NjJlZWJjLTY0NjctNGNmOC1hMGFlLWMwNTc0OWQ3ZTJmNw=="
 
 # Таймаут бездействия (секунды). Если пользователь не пишет — бот сам останавливается.
 IDLE_TIMEOUT = 10 * 60  # 10 минут
