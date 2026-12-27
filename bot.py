@@ -12,7 +12,7 @@ from telegram import (
 )
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-    filters, ContextTypes,
+    filters, ContextTypes, JobQueue,
 )
 
 logging.basicConfig(
@@ -229,6 +229,10 @@ def cancel_idle_timer(context: ContextTypes.DEFAULT_TYPE) -> None:
 def schedule_idle_timer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Планирует автостоп, если пользователь бездействует IDLE_TIMEOUT секунд."""
     cancel_idle_timer(context)
+
+    if not context.job_queue:
+        logger.warning("job_queue недоступен — автостоп отключён")
+        return
 
     chat_id = update.effective_chat.id
 
@@ -504,7 +508,13 @@ async def post_init(app: Application) -> None:
 
 
 def main() -> None:
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(post_init)
+        .job_queue(JobQueue())   # <-- инициализация job_queue
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("stop", stop_command))
